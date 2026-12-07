@@ -17,7 +17,6 @@
 #
 
 import os
-import re
 
 import boto3
 
@@ -76,6 +75,32 @@ def describe_images(client, image_ids=None, filters=None):
     return images
 
 
+def create_ssh_security_group(client, vpc_id):
+    """
+    Create a security group in the vpc with the ssh port open.
+
+    Return the id of the new security group.
+    """
+    group_name = 'mash-{0}'.format(generate_name())
+    response = client.create_security_group(
+        GroupName=group_name,
+        Description='mash temporary ssh access',
+        VpcId=vpc_id
+    )
+    security_group_id = response['GroupId']
+
+    client.authorize_security_group_ingress(
+        GroupId=security_group_id,
+        IpPermissions=[{
+            'IpProtocol': 'tcp',
+            'FromPort': 22,
+            'ToPort': 22,
+            'IpRanges': [{'CidrIp': '0.0.0.0/0'}]
+        }]
+    )
+    return security_group_id
+
+
 @contextmanager
 def setup_ec2_networking(
     access_key_id,
@@ -89,6 +114,11 @@ def setup_ec2_networking(
 
     This provides a security group with an open ssh port.
     """
+    client = None
+    ec2_setup = None
+    ssh_key_name = None
+    security_group_id = None
+
     try:
         ssh_key_name = generate_name()
         ssh_public_key = get_key_from_file(ssh_private_key_file + '.pub')
@@ -105,19 +135,19 @@ def setup_ec2_networking(
         )
 
         ec2_setup = EC2Setup(
-            access_key_id,
-            region,
-            secret_access_key,
-            None,
-            False
+            access_key=access_key_id,
+            region=region,
+            secret_key=secret_access_key,
+            session_token=None
         )
 
         if not subnet_id:
             subnet_id = ec2_setup.create_vpc_subnet()
-            security_group_id = ec2_setup.create_security_group()
+            vpc_id = ec2_setup.vpc_id
         else:
             vpc_id = get_vpc_id_from_subnet(client, subnet_id)
-            security_group_id = ec2_setup.create_security_group(vpc_id=vpc_id)
+
+        security_group_id = create_ssh_security_group(client, vpc_id)
 
         yield {
             'ssh_key_name': ssh_key_name,
@@ -125,9 +155,18 @@ def setup_ec2_networking(
             'security_group_id': security_group_id
         }
     finally:
-        with suppress(Exception):
-            client.delete_key_pair(KeyName=ssh_key_name)
-            ec2_setup.clean_up()
+        # The security group must be removed before the vpc it belongs to.
+        if client and ssh_key_name:
+            with suppress(Exception):
+                client.delete_key_pair(KeyName=ssh_key_name)
+
+        if client and security_group_id:
+            with suppress(Exception):
+                client.delete_security_group(GroupId=security_group_id)
+
+        if ec2_setup:
+            with suppress(Exception):
+                ec2_setup.clean_up()
 
 
 def wait_for_instance_termination(
@@ -240,36 +279,6 @@ def image_exists(client, cloud_image_name):
     if image:
         return True
     return False
-
-
-def get_file_list_from_s3_bucket(
-    boto3_session,
-    bucket_name,
-    filter_regex=None
-):
-    """Provides the list of files in a bucket
-    If a regex is provided in filter_regex parameter, only the matching
-    files will be included in the list returned.
-    For the file to be included in the returned list, the S3 object name has to
-    be a full match for the regex provided.
-    """
-    s3_client = boto3_session.client(service_name='s3')
-    files = []
-    if filter_regex:
-        regex = re.compile(filter_regex)
-
-    paginator = s3_client.get_paginator('list_objects_v2')
-    response_iterator = paginator.paginate(Bucket=bucket_name)
-
-    for page in response_iterator:
-        for s3_obj in page.get('Contents'):
-            file_name = s3_obj['Key']
-            if not filter_regex:
-                files.append(file_name)
-            elif re.fullmatch(regex, file_name):
-                files.append(file_name)
-
-    return files
 
 
 def download_file_from_s3_bucket(
